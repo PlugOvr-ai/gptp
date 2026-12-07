@@ -76,6 +76,7 @@ pub fn run(
         st.clock_class = cfg.clock_class;
         st.domain = cfg.domain;
         st.time_source_desc = time_desc;
+        st.served_clock = Some(clock);
         st.ts_desc = sock.ts_desc().to_string();
         st.ts_hardware = sock.is_hardware_ts();
         st.utc_offset = clock.utc_offset();

@@ -3,6 +3,7 @@
 use std::collections::VecDeque;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use crate::clock::TaiClock;
 use crate::ptp::AnnounceData;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -346,6 +347,54 @@ pub struct Status {
     pub sync: Option<SyncMonitor>,
     /// IEEE 1588 PTP served beside gPTP (--ptp).
     pub ptp1588: Option<Ptp1588Status>,
+    /// The clock the engine serves (grandmaster) or keeps (monitor), set
+    /// once it is known: the GNSS comparison measures this one.
+    pub served_clock: Option<TaiClock>,
+    /// Comparison with a GNSS receiver (--pps-compare / --gnss).
+    pub gnss: Option<GnssStatus>,
+}
+
+/// This host's clock compared with GNSS time.
+#[derive(Clone, Default)]
+pub struct GnssStatus {
+    /// What is compared, e.g. "PPS /dev/pps0 + SBP 10.0.0.5:55555".
+    pub source: String,
+    pub has_pps: bool,
+    pub has_receiver: bool,
+    /// "SBP" or "NMEA" once messages arrive.
+    pub protocol: Option<&'static str>,
+    pub connected: bool,
+    /// The receiver reports valid time (fix, or propagated from one).
+    pub time_valid: bool,
+    pub last_msg: Option<Instant>,
+    pub last_pps: Option<Instant>,
+    pub pulses: u64,
+    /// Local (PTP timescale) minus GNSS time, ns.
+    pub offset_ns: Option<f64>,
+    /// `offset_ns` is from a PPS edge (µs); else from messages (ms,
+    /// includes their latency) or, without messages, only within the
+    /// second.
+    pub precision: GnssPrecision,
+    /// Rate of `offset_ns` over the last minutes, ppm (+: local runs fast).
+    pub drift_ppm: Option<f64>,
+    /// RMS of the PPS offsets around the drift line, ns.
+    pub jitter_ns: Option<f64>,
+    /// How late the time messages arrive after the second they name (from
+    /// the PPS), ns: a sanity check of the labelling (must stay < 0.5 s).
+    pub msg_latency_ns: Option<f64>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub enum GnssPrecision {
+    #[default]
+    None,
+    /// From the time messages only.
+    Message,
+    /// PPS without messages: the offset is only known modulo 1 s.
+    PpsFraction,
+    /// PPS edge labelled by a message.
+    Pps,
 }
 
 impl Status {
@@ -376,6 +425,8 @@ impl Status {
             tai_now_secs: 0,
             sync: None,
             ptp1588: None,
+            served_clock: None,
+            gnss: None,
         }
     }
 

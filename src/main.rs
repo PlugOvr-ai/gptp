@@ -3,6 +3,7 @@ mod clocksync;
 mod config;
 mod gm;
 mod gmclock;
+mod gnss;
 mod inventory;
 mod linkstats;
 mod metrics;
@@ -123,6 +124,7 @@ fn main() -> Result<()> {
         let quit = Arc::clone(&inv_quit);
         aux.push(thread::spawn(move || linkstats::run(iface, state, quit)));
     }
+    aux.extend(gnss::start(&cfg, clock, &state, &inv_quit));
     if let Some(path) = cfg.log_metrics.clone() {
         let state = Arc::clone(&state);
         let quit = Arc::clone(&inv_quit);
@@ -284,6 +286,30 @@ fn print_status(st: &Status) {
             };
             println!("{label}: {l}");
         }
+    }
+    if let Some(g) = &st.gnss {
+        println!(
+            "gnss: {} source=\"{}\"{}{}{}",
+            gnss::summary(g),
+            g.source,
+            if !g.has_receiver {
+                ""
+            } else if !g.connected {
+                " receiver=not-connected"
+            } else if !g.time_valid {
+                " receiver=no-valid-time"
+            } else {
+                " receiver=time-valid"
+            },
+            if g.has_pps {
+                format!(" pulses={}", g.pulses)
+            } else {
+                String::new()
+            },
+            g.error
+                .as_ref()
+                .map_or(String::new(), |e| format!(" error=\"{e}\"")),
+        );
     }
     if let Some(p) = &st.ptp1588 {
         match &p.error {

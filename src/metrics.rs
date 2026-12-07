@@ -81,6 +81,24 @@ fn snapshot_json(st: &Status) -> String {
         c.announce_rx,
         st.foreign_masters.len()
     ));
+    if let Some(g) = &st.gnss {
+        let num = |v: Option<f64>, prec: usize| v.map_or("null".into(), |x| format!("{x:.prec$}"));
+        s.push_str(&format!(
+            "\"gnss\":{{\"precision\":\"{}\",\"offset_ns\":{},\"drift_ppm\":{},\"jitter_ns\":{},\"msg_latency_ns\":{},\"time_valid\":{},\"pulses\":{}}},",
+            match g.precision {
+                crate::state::GnssPrecision::None => "none",
+                crate::state::GnssPrecision::Message => "message",
+                crate::state::GnssPrecision::PpsFraction => "pps-fraction",
+                crate::state::GnssPrecision::Pps => "pps",
+            },
+            num(g.offset_ns, 0),
+            num(g.drift_ppm, 4),
+            num(g.jitter_ns, 0),
+            num(g.msg_latency_ns, 0),
+            g.time_valid,
+            g.pulses,
+        ));
+    }
     if let Some(sm) = &st.sync {
         let num = |v: Option<f64>| v.map_or("null".into(), |x| format!("{x:.0}"));
         s.push_str(&format!(
@@ -222,6 +240,11 @@ mod tests {
         });
         sm.linuxptp_status = Some("gptp-ptp4l-eth0: active".into());
         st.sync = Some(sm);
+        st.gnss = Some(crate::state::GnssStatus {
+            offset_ns: Some(2_000_412_000.0),
+            drift_ppm: Some(3.25),
+            ..Default::default()
+        });
         let mut node = NodeInfo::new([2, 0, 0, 0, 0, 9], Instant::now());
         node.ip = Some("10.0.0.2".parse().unwrap());
         node.set_name("na\"me\\x".into(), crate::state::NameSource::Mdns);
@@ -272,5 +295,8 @@ mod tests {
         assert!(line.contains("\"sync\":{\"state\":\"no-master\""));
         assert!(line.contains("\"time_sync\":{\"clocks\":[{\"name\":\"NIC clock \\\"x\\\"\""));
         assert!(line.contains("na\\\"me\\\\x"));
+        assert!(line.contains(
+            "\"gnss\":{\"precision\":\"none\",\"offset_ns\":2000412000,\"drift_ppm\":3.2500,"
+        ));
     }
 }

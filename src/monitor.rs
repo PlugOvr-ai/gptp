@@ -826,6 +826,7 @@ pub fn run(
         st.clock_identity = clock_identity;
         st.domain = domain;
         st.time_source_desc = clock.describe().to_string();
+        st.served_clock = Some(clock);
         st.ts_desc = sock.ts_desc().to_string();
         st.ts_hardware = hw;
         st.utc_offset = clock.utc_offset();

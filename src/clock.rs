@@ -90,6 +90,21 @@ impl TaiClock {
         t.to_ns() - self.offset_secs as i128 * 1_000_000_000 - self.error_ns
     }
 
+    /// The served time (ns) at a CLOCK_REALTIME instant, e.g. a PPS edge.
+    /// For a PHC the instant is carried over by a fresh cross-timestamp,
+    /// which is good to about a µs.
+    pub fn served_ns_at_realtime(&self, real_ns: i128) -> i128 {
+        match self.phc {
+            Some(id) => {
+                let a = raw(libc::CLOCK_REALTIME).to_ns();
+                let p = raw(id).to_ns();
+                let b = raw(libc::CLOCK_REALTIME).to_ns();
+                p - (a + b) / 2 + real_ns
+            }
+            None => self.realtime_ns_to_tai(real_ns).to_ns(),
+        }
+    }
+
     /// The served time is a NIC hardware clock.
     pub fn is_phc(&self) -> bool {
         self.phc.is_some()

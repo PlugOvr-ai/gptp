@@ -379,6 +379,9 @@ Selected options (see `--help` for all):
 | `--no-inventory` | off | disable node discovery and latency probing |
 | `--names <file>` | off | curated node names, one `<mac\|ip> = <name>` per line |
 | `--log-metrics <file>` | off | append JSONL health snapshots every 5 s |
+| `--pps-compare <dev>` | off | compare this clock with a GNSS receiver's PPS on this device (e.g. `/dev/pps0`), µs-accurate within the second |
+| `--gnss <host[:port]>` | off | the receiver's time messages over TCP (SBP `MSG_GPS_TIME`, port 55555 by default; NMEA ZDA/RMC also understood): the whole seconds for the PPS, or alone a ms-accurate offset |
+| `--gnss-log-interval <s>` | 60 | log offset, drift and jitter to GNSS time as an event every s seconds (0 = only changes) |
 | `--status-interval <s>` | 5 | `--no-tui`: print the status lines every s seconds (events are printed as they happen) |
 | `--node-log-interval <s\|changed>` | status interval | `--no-tui`: print the `node:` lines every s seconds; `0` = never; `changed` = a node only when it appears, its IP or name changes, it goes silent (nothing heard for 120 s) or is heard again, a probe goes unanswered or is answered again, or its jitter exceeds 1 ms or drops below 0.8 ms (the line then ends in `change=…`) |
 | `--probe-interval <s>` | 1 | inventory: ICMP/ARP probe of each node every s seconds |
@@ -433,6 +436,31 @@ restart the service, so a reinstall picks up new code and arguments.
   2017). With `--system-clock tai` the system clock already holds TAI and is
   served as it is. Keep the Pi's system clock disciplined (GNSS/NTP) — this program
   distributes the system clock, it does not discipline it.
+- **Comparing with GNSS time** (`--pps-compare`, `--gnss`): when a GNSS
+  receiver is in the network anyway (e.g. a Swift Navigation Duro/Piksi),
+  the program measures this host's clock against it — on a grandmaster the
+  time it serves, on a monitor the clock it keeps — on the PTP timescale
+  (GPS + 19 s = TAI; NMEA's UTC + the UTC offset). Wire the receiver's PPS
+  output to a GPIO (Raspberry Pi: 3.3 V only — check the receiver's level;
+  `dtoverlay=pps-gpio,gpiopin=18` in `/boot/firmware/config.txt`, then
+  `ppstest /dev/pps0` shows the edges), and give the receiver's address:
+
+  ```sh
+  gptp-gm eth0 --pps-compare /dev/pps0 --gnss 192.168.0.222
+  ```
+
+  The PPS edge gives the offset within the second (µs: the kernel's
+  interrupt timestamp), the time messages which second it was (they arrive
+  ms late — `msg latency` shows by how much; it must stay well below
+  0.5 s). Shown in the TUI, as a `gnss:` status line, in `--log-metrics`
+  and as an event every `--gnss-log-interval` seconds:
+  `GNSS: offset +2.000412 s, drift +3.217 ppm, jitter 4.10 µs, msg latency
+  +23.000 ms` — positive: this clock is ahead. Drift is fitted over 10
+  minutes; a step of the clock (> 1 ms) is logged and restarts the fit.
+  Only `--gnss`: the offset from the messages alone (ms, includes their
+  latency). Only `--pps-compare`: the offset within the second only.
+  The installer passes both options to the service. A whole-second offset
+  such as 18, 19 or 37 s points at a time scale mix-up (UTC vs GPS vs TAI).
 - **Hardware timestamping is used automatically** when the NIC supports it
   (e.g. Raspberry Pi 5 / CM4; check with `ethtool -T eth0`): frames are
   stamped in the MAC/PHY via `SO_TIMESTAMPING`. Sync origin (via the

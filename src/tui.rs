@@ -16,7 +16,9 @@ use crate::config::TimeSync;
 use crate::gm::Cmd;
 use crate::monitor::fmt_ns;
 use crate::ptp;
-use crate::state::{Ptp1588Status, Role, Status, SyncMonitor, SyncState};
+use crate::state::{
+    GnssPrecision, GnssStatus, Ptp1588Status, Role, Status, SyncMonitor, SyncState,
+};
 
 pub fn run(state: Arc<Mutex<Status>>, cmds: Sender<Cmd>) -> Result<()> {
     let mut terminal = ratatui::init();
@@ -77,6 +79,9 @@ fn draw(f: &mut Frame, st: &Status) {
     if ptp1588.is_some() {
         constraints.push(Constraint::Length(5));
     }
+    if st.gnss.is_some() {
+        constraints.push(Constraint::Length(4));
+    }
     constraints.push(Constraint::Min(6));
     constraints.push(Constraint::Length(9));
     constraints.push(Constraint::Length(1));
@@ -108,6 +113,12 @@ fn draw(f: &mut Frame, st: &Status) {
         None
     };
     let ptp1588_area = if ptp1588.is_some() {
+        idx += 1;
+        Some(rows[idx])
+    } else {
+        None
+    };
+    let gnss_area = if st.gnss.is_some() {
         idx += 1;
         Some(rows[idx])
     } else {
@@ -149,6 +160,9 @@ fn draw(f: &mut Frame, st: &Status) {
     }
     if let (Some(area), Some(p)) = (ptp1588_area, ptp1588) {
         draw_ptp1588(f, area, st, p);
+    }
+    if let (Some(area), Some(g)) = (gnss_area, st.gnss.as_ref()) {
+        draw_gnss(f, area, g);
     }
     draw_nodes(f, nodes_area, st);
 
@@ -769,6 +783,85 @@ fn draw_ptp1588(f: &mut Frame, area: Rect, st: &Status, p: &Ptp1588Status) {
     );
 }
 
+fn draw_gnss(f: &mut Frame, area: Rect, g: &GnssStatus) {
+    let now = std::time::Instant::now();
+    let ok = Style::default().fg(Color::Green);
+    let bad = Style::default().fg(Color::Red).bold();
+    let dim = Style::default().fg(Color::DarkGray);
+    let mut sources = Vec::new();
+    if g.has_pps {
+        let alive = g
+            .last_pps
+            .is_some_and(|t| now.duration_since(t).as_secs() < 3);
+        sources.push(if alive {
+            Span::styled(format!("PPS ✓ {} pulses", g.pulses), ok)
+        } else {
+            Span::styled("PPS: no edges", bad)
+        });
+        sources.push(Span::raw("   "));
+    }
+    if g.has_receiver {
+        sources.push(match (g.connected, g.time_valid) {
+            (true, true) => Span::styled(
+                format!("{} time valid", g.protocol.unwrap_or("receiver")),
+                ok,
+            ),
+            (true, false) => Span::styled(
+                format!(
+                    "{}: no valid time (fix?)",
+                    g.protocol.unwrap_or("connected, no time messages")
+                ),
+                bad,
+            ),
+            (false, _) => Span::styled("receiver not connected", bad),
+        });
+    }
+    if let Some(e) = &g.error {
+        sources.push(Span::styled(format!("   {e}"), bad));
+    }
+    let mut values = match g.offset_ns {
+        Some(off) => {
+            let (note, style) = match g.precision {
+                GnssPrecision::Pps => ("", Style::default().bold()),
+                GnssPrecision::Message => (
+                    "  (messages: ±latency)",
+                    Style::default().fg(Color::Yellow).bold(),
+                ),
+                _ => (
+                    "  (within the second only)",
+                    Style::default().fg(Color::Yellow).bold(),
+                ),
+            };
+            vec![
+                Span::styled("Offset ", dim),
+                Span::styled(fmt_ns(off), style),
+                Span::styled(note, dim),
+            ]
+        }
+        None => vec![Span::styled("Offset —", dim)],
+    };
+    if let Some(d) = g.drift_ppm {
+        values.push(Span::styled("   Drift ", dim));
+        values.push(Span::raw(format!("{d:+.3} ppm")));
+    }
+    if let Some(j) = g.jitter_ns {
+        values.push(Span::styled("   Jitter ", dim));
+        values.push(Span::raw(fmt_ns(j).trim_start_matches('+').to_string()));
+    }
+    if let Some(l) = g.msg_latency_ns {
+        values.push(Span::styled("   Msg latency ", dim));
+        values.push(Span::raw(fmt_ns(l)));
+    }
+    f.render_widget(
+        Paragraph::new(vec![Line::from(sources), Line::from(values)]).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(format!(" This clock − GNSS time  ({}) ", g.source)),
+        ),
+        area,
+    );
+}
+
 fn fmt_bps(bps: f64) -> String {
     if bps >= 1e6 {
         format!("{:.1} Mb/s", bps / 1e6)
@@ -1052,6 +1145,36 @@ mod tests {
             out.push('\n');
         }
         out
+    }
+
+    #[test]
+    fn gnss_panel_renders() {
+        let mut st = Status::new("eth0".into());
+        st.gnss = Some(GnssStatus {
+            source: "PPS /dev/pps0 + 10.0.0.5:55555".into(),
+            has_pps: true,
+            has_receiver: true,
+            protocol: Some("SBP"),
+            connected: true,
+            time_valid: true,
+            last_pps: Some(std::time::Instant::now()),
+            pulses: 3600,
+            offset_ns: Some(2_000_412_345.0),
+            precision: GnssPrecision::Pps,
+            drift_ppm: Some(3.217),
+            jitter_ns: Some(4_100.0),
+            msg_latency_ns: Some(23_000_000.0),
+            ..Default::default()
+        });
+        let out = render(&st);
+        if std::env::var("SHOW").is_ok() {
+            println!("{out}");
+        }
+        assert!(out.contains("This clock − GNSS time  (PPS /dev/pps0 + 10.0.0.5:55555)"));
+        assert!(out.contains("PPS ✓ 3600 pulses   SBP time valid"));
+        assert!(out.contains(
+            "Offset +2.000412 s   Drift +3.217 ppm   Jitter 4.10 µs   Msg latency +23.000 ms"
+        ));
     }
 
     #[test]

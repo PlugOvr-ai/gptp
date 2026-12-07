@@ -347,6 +347,29 @@ pub struct Config {
     #[arg(long, value_name = "FILE")]
     pub log_metrics: Option<String>,
 
+    /// Compare this host's clock (the served time on a grandmaster) with
+    /// the PPS of a GNSS receiver on this PPS device (e.g. /dev/pps0 from
+    /// the pps-gpio overlay): µs-accurate offset within the second. The
+    /// whole seconds come from --gnss
+    #[arg(long, value_name = "DEV")]
+    pub pps_compare: Option<String>,
+
+    /// GNSS receiver whose time messages label the PPS edges (or, without
+    /// --pps-compare, give a ms-accurate offset): TCP host[:port], default
+    /// port 55555 (Swift Navigation SBP; NMEA ZDA/RMC also understood)
+    #[arg(long, value_name = "HOST[:PORT]")]
+    pub gnss: Option<String>,
+
+    /// Log the offset to GNSS time and the drift as an event every this
+    /// many seconds (0 = only changes)
+    #[arg(
+        long,
+        value_name = "SECS",
+        default_value_t = 60,
+        value_parser = clap::value_parser!(u64).range(0..=86400)
+    )]
+    pub gnss_log_interval: u64,
+
     /// Run without the TUI and log status lines to stdout instead. Events
     /// (ALARM, WARNING, ...) are printed as they happen
     #[arg(long)]
