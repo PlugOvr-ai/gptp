@@ -20,6 +20,15 @@ pub enum TimeSync {
     Ntp,
 }
 
+/// --lock-to-gnss: a large offset found while already serving.
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LateFix {
+    /// Step the clock once (the slaves see one jump)
+    Step,
+    /// Change its rate by up to --gnss-max-slew until the offset is gone
+    Slew,
+}
+
 /// The timescale of the system clock (`--system-clock`).
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SystemClockScale {
@@ -63,6 +72,13 @@ pub enum NodeLog {
     /// A node when it appears, when it goes silent or is heard again, and
     /// probe loss or jitter crossing the thresholds.
     Changed,
+}
+
+fn parse_positive_ms(s: &str) -> Result<f64, String> {
+    match s.parse::<f64>() {
+        Ok(v) if v > 0.0 && v <= 60_000.0 => Ok(v),
+        _ => Err(format!("expected milliseconds > 0 (up to 60000), got {s}")),
+    }
 }
 
 fn parse_node_log(s: &str) -> Result<NodeLog, String> {
@@ -359,6 +375,76 @@ pub struct Config {
     /// port 55555 (Swift Navigation SBP; NMEA ZDA/RMC also understood)
     #[arg(long, value_name = "HOST[:PORT]")]
     pub gnss: Option<String>,
+
+    /// Grandmaster: steer the system clock to the GNSS (the PPS, labelled
+    /// by --gnss): stepped once, then a slow servo on its rate; holdover
+    /// with the learned rate while GNSS is lost. Announces clockClass 6
+    /// (locked) / 7 (holdover) and timeSource GPS. Needs CAP_SYS_TIME
+    #[arg(
+        long,
+        requires_all = ["pps_compare", "gnss"],
+        conflicts_with_all = ["monitor", "seed_from_gnss"]
+    )]
+    pub lock_to_gnss: bool,
+
+    /// --lock-to-gnss: at startup, stay silent until locked to GNSS, at
+    /// most this many seconds (0 = announce at once); then announce with
+    /// the current time and lock later (see --gnss-late-fix)
+    #[arg(
+        long,
+        value_name = "SECS",
+        default_value_t = 300,
+        requires = "lock_to_gnss",
+        value_parser = clap::value_parser!(u64).range(0..=86400)
+    )]
+    pub gnss_wait: u64,
+
+    /// --lock-to-gnss: when GNSS time comes (back) while already serving and
+    /// the clock is more than --gnss-step-threshold off: step = one jump,
+    /// the slaves follow at once; slew = no jump, the rate is changed by up
+    /// to --gnss-max-slew until the offset is gone (1 s takes 10000 s at
+    /// 100 ppm)
+    #[arg(
+        long,
+        value_enum,
+        value_name = "MODE",
+        default_value = "step",
+        requires = "lock_to_gnss"
+    )]
+    pub gnss_late_fix: LateFix,
+
+    /// --lock-to-gnss: offsets above this (ms) are stepped or slewed (see
+    /// --gnss-late-fix); below it, the servo pulls them in
+    #[arg(
+        long,
+        value_name = "MS",
+        default_value_t = 1.0,
+        requires = "lock_to_gnss",
+        value_parser = parse_positive_ms
+    )]
+    pub gnss_step_threshold: f64,
+
+    /// --lock-to-gnss: largest rate change used for slewing, ppm (gPTP
+    /// clocks must stay within ±100 ppm)
+    #[arg(
+        long,
+        value_name = "PPM",
+        default_value_t = 100,
+        requires = "lock_to_gnss",
+        value_parser = clap::value_parser!(u32).range(1..=500)
+    )]
+    pub gnss_max_slew: u32,
+
+    /// --lock-to-gnss: after losing GNSS, announce holdover (clockClass 7)
+    /// for this many seconds, then the configured --clock-class
+    #[arg(
+        long,
+        value_name = "SECS",
+        default_value_t = 3600,
+        requires = "lock_to_gnss",
+        value_parser = clap::value_parser!(u64).range(0..=604800)
+    )]
+    pub gnss_holdover: u64,
 
     /// Log the offset to GNSS time and the drift as an event every this
     /// many seconds (0 = only changes)

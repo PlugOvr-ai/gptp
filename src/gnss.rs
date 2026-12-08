@@ -22,9 +22,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::clock::TaiClock;
-use crate::config::Config;
+use crate::clocksync::{self, Adjtimex, SystemClock};
+use crate::config::{Config, LateFix};
 use crate::monitor::fmt_ns;
-use crate::state::{GnssPrecision, GnssStatus, Status};
+use crate::state::{GnssLock, GnssPrecision, GnssStatus, Role, Status};
 
 const NS: i128 = 1_000_000_000;
 /// Default TCP port of Swift Navigation receivers (SBP).
@@ -61,12 +62,24 @@ pub fn start(
         source: source.join(" + "),
         has_pps: cfg.pps_compare.is_some(),
         has_receiver: cfg.gnss.is_some(),
+        lock: cfg.lock_to_gnss.then_some(GnssLock::Waiting),
         ..Default::default()
     });
     let shared = Arc::new(Mutex::new(Shared {
         coarse: VecDeque::new(),
         tracker: Tracker::new(Duration::from_secs(cfg.gnss_log_interval)),
         last_pps: None,
+        discipline: cfg.lock_to_gnss.then(|| {
+            Discipline::new(
+                Adjtimex,
+                LockCfg {
+                    late_fix: cfg.gnss_late_fix,
+                    step_threshold_ns: cfg.gnss_step_threshold * 1e6,
+                    max_slew_ppb: cfg.gnss_max_slew as f64 * 1e3,
+                    holdover: Duration::from_secs(cfg.gnss_holdover),
+                },
+            )
+        }),
     }));
     let mut threads = Vec::new();
     if let Some(dev) = cfg.pps_compare.clone() {
@@ -117,6 +130,8 @@ struct Shared {
     coarse: VecDeque<(Instant, i128)>,
     tracker: Tracker,
     last_pps: Option<Instant>,
+    /// --lock-to-gnss: steers the system clock.
+    discipline: Option<Discipline<Adjtimex>>,
 }
 
 impl Shared {
@@ -298,7 +313,10 @@ fn precision_label(p: GnssPrecision) -> &'static str {
 /// One-line summary for the log: offset, drift, jitter.
 pub fn summary(g: &GnssStatus) -> String {
     let Some(off) = g.offset_ns else {
-        return "no offset yet".into();
+        return match g.lock {
+            Some(l) => format!("no offset yet, lock {}", l.label()),
+            None => "no offset yet".into(),
+        };
     };
     let mut s = format!("offset {}", fmt_ns(off));
     match g.precision {
@@ -314,6 +332,12 @@ pub fn summary(g: &GnssStatus) -> String {
     }
     if let Some(l) = g.msg_latency_ns {
         s.push_str(&format!(", msg latency {}", fmt_ns(l)));
+    }
+    if let Some(l) = g.lock {
+        s.push_str(&format!(", lock {}", l.label()));
+        if let Some(f) = g.lock_freq_ppm {
+            s.push_str(&format!(" (rate {f:+.3} ppm)"));
+        }
     }
     s
 }
@@ -434,6 +458,7 @@ fn pps_read(
     let mut warned = false;
     while !quit.load(Ordering::SeqCst) {
         let now = Instant::now();
+        discipline_tick(state, shared, now);
         let Some((seq, edge_real)) = pps_fetch(f.as_raw_fd())? else {
             if !present && !warned && now.duration_since(opened) >= PPS_LOST {
                 warned = true;
@@ -464,14 +489,32 @@ fn pps_read(
         let coarse = sh.best_coarse(now, COARSE_KEEP);
         let (offset, precision) = pps_offset(edge, coarse);
         let mut st = state.lock().unwrap();
+        let serving = st.role != Role::Seeding;
+        let mut lock_events = Vec::new();
+        if let (Some(d), GnssPrecision::Pps) = (sh.discipline.as_mut(), precision) {
+            // The servo steers the system clock: measured on it directly
+            // (the served NIC clock follows it).
+            let sys = base.realtime_ns_to_tai(edge_real).to_ns();
+            let (sys_off, _) = pps_offset(sys, coarse);
+            let (ev, stepped) = d.sample(now, sys_off as f64, serving);
+            lock_events = ev;
+            if stepped {
+                // Labels received before the step are off by it.
+                sh.coarse.clear();
+            }
+        }
         let Some(g) = st.gnss.as_mut() else {
             return Ok(());
         };
+        if let Some(d) = &sh.discipline {
+            d.publish(g);
+        }
         g.last_pps = Some(now);
         g.pulses += 1;
         g.error = None;
         g.msg_latency_ns = coarse.map(|c| (c - offset) as f64);
-        let mut events = sh.tracker.add(now, offset, precision, g);
+        let mut events = lock_events;
+        events.extend(sh.tracker.add(now, offset, precision, g));
         drop(sh);
         if !present {
             present = true;
@@ -482,6 +525,300 @@ fn pps_read(
         }
     }
     Ok(())
+}
+
+/// Holdover and conflict checks of the servo, also without PPS edges.
+fn discipline_tick(state: &Mutex<Status>, shared: &Mutex<Shared>, now: Instant) {
+    let mut sh = shared.lock().unwrap();
+    let Some(d) = sh.discipline.as_mut() else {
+        return;
+    };
+    let events = d.tick(now);
+    let mut st = state.lock().unwrap();
+    if let Some(g) = st.gnss.as_mut() {
+        d.publish(g);
+    }
+    for e in events {
+        st.log(e);
+    }
+}
+
+/// What the grandmaster announces: clockClass, clockAccuracy, timeSource.
+/// Locked to GNSS: 6, within 10 µs (0x25 — the PPS arrives by interrupt),
+/// GPS; holdover: 7, unknown, GPS; otherwise as configured.
+pub fn announce_quality(st: &Status, cfg: &Config) -> (u8, u8, u8) {
+    match st.gnss.as_ref().and_then(|g| g.lock) {
+        Some(GnssLock::Locked) => (6, 0x25, 0x20),
+        Some(GnssLock::Holdover) => (7, 0xFE, 0x20),
+        _ => (cfg.clock_class, cfg.clock_accuracy, cfg.time_source),
+    }
+}
+
+// ------------------------------------------------------------- discipline
+
+/// PI gains per 1-s PPS sample. Poles at |z| = 0.89 (time constant about
+/// 9 s), slightly underdamped: the µs interrupt jitter of the PPS is
+/// averaged instead of passed on to the rate.
+const KP: f64 = 0.2;
+const KI: f64 = 0.02;
+/// The kernel's frequency range, ppb.
+const MAX_FREQ_PPB: f64 = 500_000.0;
+/// Within this the clock counts as locked, ns.
+const LOCKED_NS: f64 = 20_000.0;
+/// Locked, then this far off: lock lost (settling again), ns.
+const UNLOCK_NS: f64 = 200_000.0;
+/// A sample this far from the last one while locked is a spike, ns;
+/// three in a row are believed.
+const SPIKE_NS: f64 = 200_000.0;
+/// PPS samples ignored after a step (taken before it took effect).
+const SKIP_AFTER_STEP: u32 = 2;
+const CONFLICT_CHECK: Duration = Duration::from_secs(30);
+
+struct LockCfg {
+    late_fix: LateFix,
+    step_threshold_ns: f64,
+    max_slew_ppb: f64,
+    holdover: Duration,
+}
+
+/// Steers a clock to the GNSS from one offset per PPS edge.
+struct Discipline<C: SystemClock> {
+    clock: C,
+    cfg: LockCfg,
+    state: GnssLock,
+    /// The clock's frequency correction without the proportional term
+    /// (the learned rate, kept in holdover), ppb.
+    freq: f64,
+    /// Currently set, ppb.
+    applied: f64,
+    skip: u32,
+    spikes: u32,
+    last_off: Option<f64>,
+    last_sample: Option<Instant>,
+    lost_at: Option<Instant>,
+    conflict_checked: Option<Instant>,
+    /// Disabled because another time service runs (else: adjtimex failed).
+    conflict: bool,
+    /// Finds the other time services (replaced in tests).
+    others: fn() -> Vec<(String, u32)>,
+}
+
+impl<C: SystemClock> Discipline<C> {
+    fn new(mut clock: C, cfg: LockCfg) -> Self {
+        let freq = clock.freq_ppb().unwrap_or(0.0);
+        Discipline {
+            clock,
+            cfg,
+            state: GnssLock::Waiting,
+            freq,
+            applied: freq,
+            skip: 0,
+            spikes: 0,
+            last_off: None,
+            last_sample: None,
+            lost_at: None,
+            conflict_checked: None,
+            conflict: false,
+            others: || clocksync::running(clocksync::CONFLICTING_DAEMONS),
+        }
+    }
+
+    fn publish(&self, g: &mut GnssStatus) {
+        g.lock = Some(self.state);
+        g.lock_freq_ppm = Some(self.applied / 1e3);
+        g.holdover_since = self.lost_at;
+    }
+
+    fn set_freq(&mut self, ppb: f64) -> Result<(), String> {
+        let ppb = ppb.clamp(-MAX_FREQ_PPB, MAX_FREQ_PPB);
+        self.clock.set_freq_ppb(ppb).map_err(|e| self.fail(e))?;
+        self.applied = ppb;
+        Ok(())
+    }
+
+    fn fail(&mut self, e: std::io::Error) -> String {
+        self.state = GnssLock::Disabled;
+        let why = if e.raw_os_error() == Some(libc::EPERM) {
+            "needs CAP_SYS_TIME (root)".to_string()
+        } else {
+            e.to_string()
+        };
+        format!("ALARM: --lock-to-gnss: steering the system clock failed ({why}) — not locked")
+    }
+
+    /// One offset (this clock − GNSS, ns) from a labelled PPS edge;
+    /// `serving`: already announcing. Returns the events and whether the
+    /// clock was stepped.
+    fn sample(&mut self, now: Instant, off: f64, serving: bool) -> (Vec<String>, bool) {
+        let mut ev = Vec::new();
+        if self.state == GnssLock::Disabled {
+            return (ev, false);
+        }
+        self.last_sample = Some(now);
+        if let Some(lost) = self.lost_at.take() {
+            ev.push(format!(
+                "GNSS back after {:.0} s: clock {} off",
+                now.duration_since(lost).as_secs_f64(),
+                fmt_ns(off)
+            ));
+            self.state = GnssLock::Settling;
+            self.last_off = None;
+        }
+        if self.skip > 0 {
+            self.skip -= 1;
+            return (ev, false);
+        }
+        if off.abs() > self.cfg.step_threshold_ns {
+            if !serving || self.cfg.late_fix == LateFix::Step {
+                if let Err(e) = self.clock.step_ns(-(off.round() as i128)) {
+                    ev.push(self.fail(e));
+                    return (ev, false);
+                }
+                ev.push(format!(
+                    "Clock stepped by {} to GNSS time{}",
+                    fmt_ns(-off),
+                    if serving {
+                        " (--gnss-late-fix step: the slaves see this jump)"
+                    } else {
+                        ""
+                    }
+                ));
+                // The proportional term was for the old offset.
+                let freq = self.freq;
+                if let Err(e) = self.set_freq(freq) {
+                    ev.push(e);
+                }
+                self.skip = SKIP_AFTER_STEP;
+                self.last_off = None;
+                if self.state != GnssLock::Disabled {
+                    self.state = GnssLock::Settling;
+                }
+                return (ev, true);
+            }
+            // Slew: the learned rate plus the largest allowed change.
+            let target = self.freq - off.signum() * self.cfg.max_slew_ppb;
+            if let Err(e) = self.set_freq(target) {
+                ev.push(e);
+                return (ev, false);
+            }
+            if self.state != GnssLock::Slewing {
+                ev.push(format!(
+                    "Slewing the clock {} to GNSS time at {:.0} ppm (--gnss-late-fix slew): \
+                     about {:.0} s",
+                    fmt_ns(-off),
+                    self.cfg.max_slew_ppb / 1e3,
+                    off.abs() / self.cfg.max_slew_ppb
+                ));
+                self.state = GnssLock::Slewing;
+            }
+            self.last_off = None;
+            return (ev, false);
+        }
+        if self.state == GnssLock::Locked
+            && self.spikes < 3
+            && self.last_off.is_some_and(|l| (off - l).abs() > SPIKE_NS)
+        {
+            self.spikes += 1;
+            return (ev, false);
+        }
+        self.spikes = 0;
+        self.freq = (self.freq - KI * off).clamp(-MAX_FREQ_PPB, MAX_FREQ_PPB);
+        let freq = self.freq - KP * off;
+        if let Err(e) = self.set_freq(freq) {
+            ev.push(e);
+            return (ev, false);
+        }
+        self.last_off = Some(off);
+        if off.abs() < LOCKED_NS {
+            if self.state != GnssLock::Locked {
+                ev.push(format!(
+                    "Locked to GNSS: offset {}, rate correction {:+.3} ppm",
+                    fmt_ns(off),
+                    self.freq / 1e3
+                ));
+                self.state = GnssLock::Locked;
+            }
+        } else if self.state != GnssLock::Locked {
+            self.state = GnssLock::Settling;
+        } else if off.abs() > UNLOCK_NS {
+            ev.push(format!("GNSS lock lost: offset {}", fmt_ns(off)));
+            self.state = GnssLock::Settling;
+        }
+        (ev, false)
+    }
+
+    /// Holdover when the labelled PPS stops; conflicting time services.
+    fn tick(&mut self, now: Instant) -> Vec<String> {
+        let mut ev = Vec::new();
+        if self
+            .conflict_checked
+            .is_none_or(|t| now.duration_since(t) >= CONFLICT_CHECK)
+        {
+            self.conflict_checked = Some(now);
+            let others = (self.others)();
+            match (others.is_empty(), self.conflict) {
+                (false, false) if self.state != GnssLock::Disabled => {
+                    let names: Vec<_> = others.iter().map(|(n, _)| n.as_str()).collect();
+                    ev.push(format!(
+                        "ALARM: --lock-to-gnss: {} also sets the clock — not steering while \
+                         it runs",
+                        names.join(", ")
+                    ));
+                    self.conflict = true;
+                    self.state = GnssLock::Disabled;
+                    self.last_sample = None;
+                    self.lost_at = None;
+                    return ev;
+                }
+                (true, true) => {
+                    ev.push("--lock-to-gnss: no other time service left — steering again".into());
+                    self.conflict = false;
+                    self.state = GnssLock::Waiting;
+                }
+                _ => {}
+            }
+        }
+        let silent = self
+            .last_sample
+            .is_none_or(|t| now.duration_since(t) >= PPS_LOST);
+        match self.state {
+            GnssLock::Locked | GnssLock::Settling | GnssLock::Slewing
+                if silent && self.last_sample.is_some() =>
+            {
+                let freq = self.freq;
+                if let Err(e) = self.set_freq(freq) {
+                    ev.push(e);
+                    return ev;
+                }
+                if self.state == GnssLock::Locked {
+                    self.state = GnssLock::Holdover;
+                    ev.push(format!(
+                        "GNSS lost (no labelled PPS) — holdover on the learned rate \
+                         ({:+.3} ppm), clockClass 7 for {} s",
+                        self.freq / 1e3,
+                        self.cfg.holdover.as_secs()
+                    ));
+                } else {
+                    self.state = GnssLock::Waiting;
+                    ev.push("GNSS lost before the lock — waiting".into());
+                }
+                self.lost_at = Some(now);
+            }
+            GnssLock::Holdover
+                if self
+                    .lost_at
+                    .is_some_and(|t| now.duration_since(t) >= self.cfg.holdover) =>
+            {
+                self.state = GnssLock::HoldoverExpired;
+                ev.push(format!(
+                    "GNSS holdover over ({} s): announcing the configured clockClass again",
+                    self.cfg.holdover.as_secs()
+                ));
+            }
+            _ => {}
+        }
+        ev
+    }
 }
 
 // --------------------------------------------------------- time messages
@@ -573,6 +910,8 @@ fn msg_read(
             Err(e) => return e.to_string(),
         };
         let now = Instant::now();
+        // Also here: the PPS thread may be down (no device).
+        discipline_tick(state, shared, now);
         let recv = served(state, base).served_ns_at_realtime(realtime_ns());
         let msgs = parser.push(&buf[..n]);
         if !msgs.is_empty() {
@@ -989,6 +1328,165 @@ mod tests {
             assert!(i == 0 || ev.is_empty(), "{ev:?}");
         }
         assert!((g.drift_ppm.unwrap() - 2.0).abs() < 0.01);
+    }
+
+    /// A clock with a crystal error, steered by the discipline.
+    struct SimClock {
+        /// clock − true time, ns
+        error_ns: f64,
+        crystal_ppb: f64,
+        adj_ppb: f64,
+        steps: u32,
+    }
+
+    impl SystemClock for SimClock {
+        fn step_ns(&mut self, ns: i128) -> std::io::Result<()> {
+            self.error_ns += ns as f64;
+            self.steps += 1;
+            Ok(())
+        }
+        fn freq_ppb(&mut self) -> std::io::Result<f64> {
+            Ok(self.adj_ppb)
+        }
+        fn set_freq_ppb(&mut self, ppb: f64) -> std::io::Result<()> {
+            self.adj_ppb = ppb;
+            Ok(())
+        }
+    }
+
+    fn sim(error_ns: f64, late_fix: LateFix) -> Discipline<SimClock> {
+        let mut d = Discipline::new(
+            SimClock {
+                error_ns,
+                crystal_ppb: 12_000.0,
+                adj_ppb: 0.0,
+                steps: 0,
+            },
+            LockCfg {
+                late_fix,
+                step_threshold_ns: 1e6,
+                max_slew_ppb: 100_000.0,
+                holdover: Duration::from_secs(3600),
+            },
+        );
+        d.others = Vec::new;
+        d
+    }
+
+    /// Run `secs` PPS seconds with ±3 µs of interrupt jitter; returns the
+    /// events and the largest |error| over the last 30 s.
+    fn run(
+        d: &mut Discipline<SimClock>,
+        t: &mut Instant,
+        secs: u32,
+        serving: bool,
+    ) -> (Vec<String>, f64) {
+        let mut events = Vec::new();
+        let mut worst = 0.0f64;
+        let mut seed = 12345u32;
+        for i in 0..secs {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            let jitter = (seed >> 16) as f64 / 65_536.0 * 6_000.0 - 3_000.0;
+            let off = d.clock.error_ns + jitter;
+            events.extend(d.sample(*t, off, serving).0);
+            events.extend(d.tick(*t));
+            d.clock.error_ns += d.clock.crystal_ppb + d.clock.adj_ppb;
+            *t += Duration::from_secs(1);
+            if i + 30 >= secs {
+                worst = worst.max(d.clock.error_ns.abs());
+            }
+        }
+        (events, worst)
+    }
+
+    #[test]
+    fn discipline_steps_locks_and_holds_over() {
+        let mut d = sim(2.5e9, LateFix::Step);
+        let mut t = Instant::now();
+        let (ev, worst) = run(&mut d, &mut t, 180, false);
+        assert_eq!(d.clock.steps, 1, "{ev:?}");
+        assert!(ev[0].starts_with("Clock stepped by -2.5000"), "{ev:?}");
+        assert!(ev.iter().any(|e| e.starts_with("Locked to GNSS")), "{ev:?}");
+        assert_eq!(d.state, GnssLock::Locked);
+        assert!(worst < 5_000.0, "error {worst} ns");
+        // The learned rate cancels the crystal.
+        assert!((d.freq + 12_000.0).abs() < 300.0, "rate {}", d.freq);
+
+        // GNSS lost: holdover on the learned rate.
+        let ev = d.tick(t + Duration::from_secs(5));
+        assert_eq!(d.state, GnssLock::Holdover, "{ev:?}");
+        assert_eq!(d.clock.adj_ppb, d.freq);
+        let ev = d.tick(t + Duration::from_secs(3605));
+        assert_eq!(d.state, GnssLock::HoldoverExpired, "{ev:?}");
+        // Back an hour later, drifted on the learned rate: settles and
+        // locks again without a step.
+        d.clock.error_ns += (d.clock.crystal_ppb + d.clock.adj_ppb) * 3606.0;
+        assert!(d.clock.error_ns.abs() < 1e6, "{}", d.clock.error_ns);
+        let mut t = t + Duration::from_secs(3606);
+        let (ev, _) = run(&mut d, &mut t, 60, true);
+        assert!(ev[0].starts_with("GNSS back after 3601 s"), "{ev:?}");
+        assert_eq!(d.clock.steps, 1);
+        assert_eq!(d.state, GnssLock::Locked);
+    }
+
+    #[test]
+    fn discipline_stands_down_for_other_time_services() {
+        let mut d = sim(0.0, LateFix::Step);
+        d.others = || vec![("chronyd".into(), 1)];
+        let t = Instant::now();
+        assert!(d.tick(t)[0].contains("chronyd also sets the clock"));
+        assert_eq!(d.state, GnssLock::Disabled);
+        assert!(d.sample(t, 5e6, false).0.is_empty());
+        assert_eq!(d.clock.steps, 0);
+        d.others = Vec::new;
+        assert!(d.tick(t + CONFLICT_CHECK)[0].contains("steering again"));
+        assert_eq!(d.state, GnssLock::Waiting);
+    }
+
+    #[test]
+    fn late_fix_step_or_slew_while_serving() {
+        let mut t = Instant::now();
+        let mut d = sim(5e6, LateFix::Step);
+        let (ev, _) = run(&mut d, &mut t, 60, true);
+        assert_eq!(d.clock.steps, 1);
+        assert!(ev[0].contains("the slaves see this jump"), "{ev:?}");
+
+        let mut d = sim(5e6, LateFix::Slew);
+        let (ev, worst) = run(&mut d, &mut t, 200, true);
+        assert_eq!(d.clock.steps, 0, "{ev:?}");
+        assert!(ev[0].starts_with("Slewing the clock -5.00"), "{ev:?}");
+        assert_eq!(d.state, GnssLock::Locked, "{ev:?}");
+        assert!(worst < 5_000.0, "error {worst} ns");
+    }
+
+    #[test]
+    fn announce_quality_follows_the_lock() {
+        use clap::Parser;
+        let cfg = Config::parse_from([
+            "gptp-gm",
+            "eth0",
+            "--pps-compare",
+            "/dev/pps0",
+            "--gnss",
+            "x",
+            "--lock-to-gnss",
+        ]);
+        let mut st = Status::new("eth0".into());
+        assert_eq!(announce_quality(&st, &cfg), (248, 0xFE, 0xA0));
+        let mut g = GnssStatus::default();
+        for (lock, q) in [
+            (GnssLock::Waiting, (248, 0xFE, 0xA0)),
+            (GnssLock::Settling, (248, 0xFE, 0xA0)),
+            (GnssLock::Locked, (6, 0x25, 0x20)),
+            (GnssLock::Holdover, (7, 0xFE, 0x20)),
+            (GnssLock::HoldoverExpired, (248, 0xFE, 0xA0)),
+        ] {
+            g.lock = Some(lock);
+            st.gnss = Some(g.clone());
+            assert_eq!(announce_quality(&st, &cfg), q, "{lock:?}");
+        }
+        // --lock-to-gnss needs both inputs.
+        assert!(Config::try_parse_from(["gptp-gm", "eth0", "--lock-to-gnss"]).is_err());
     }
 
     #[test]

@@ -16,7 +16,8 @@
 # and other time services (chrony, ntpd, ptp4l/phc2sys, ...) are disabled
 # without asking - for the grandmaster and the monitor (which then checks the
 # clock against the master). --time-sync none leaves them alone; with
-# --ntp-once or --seed-from-gnss all of them are disabled, timesyncd too.
+# --ntp-once, --seed-from-gnss or --lock-to-gnss all of them are disabled,
+# timesyncd too.
 #
 # Slave monitor that also keeps this machine's time in sync with the master:
 #
@@ -45,6 +46,12 @@
 #        that copy PTP time unchanged (phc2sys -O 0): stepped early at boot
 #        (RTC, UTC) and after each NTP sync; the RTC stays UTC. Served as it
 #        is. --uninstall gm steps it back.
+#   ... | sudo sh -s -- eth0 --pps-compare /dev/pps0 --gnss 192.168.0.222 \
+#        --lock-to-gnss [--gnss-wait 300] [--gnss-late-fix step|slew]
+#        the grandmaster steers its clock to a GNSS receiver (its PPS on a
+#        GPIO, its time messages over TCP) and announces clockClass 6, in
+#        holdover 7; other time services are disabled. Combinable with
+#        --ntp-once (a rough time at boot) and --system-clock tai.
 #
 # The service logs a status block every 5 s, with one node: line per node of
 # the inventory. To write less to the journal (e.g. on an SD card):
@@ -303,6 +310,7 @@ SETUP_EXTRA=""
 NTP_ONCE=""
 INTERNET_CHECK=""
 SEED=0
+LOCK=0
 PTP=""
 SYSTEM_CLOCK=""
 UTC_OFFSET=37
@@ -323,6 +331,7 @@ for arg in "$@"; do
     case "$arg" in
         --monitor) MONITOR=1 ;;
         --seed-from-gnss) SEED=1 ;;
+        --lock-to-gnss) LOCK=1 ;;
         --ptp=*) PTP="${arg#--ptp=}" ;;
         --ntp-once=*) NTP_ONCE="${arg#--ntp-once=}" ;;
         --internet-check=*) INTERNET_CHECK="${arg#--internet-check=}" ;;
@@ -339,7 +348,7 @@ for arg in "$@"; do
 done
 case "$SYSTEM_CLOCK" in
     "" | utc) ;;
-    tai) [ -n "$NTP_ONCE" ] || die "--system-clock tai needs --ntp-once (the clock is set from NTP, then stepped to TAI)" ;;
+    tai) [ -n "$NTP_ONCE" ] || [ "$LOCK" -eq 1 ] || die "--system-clock tai needs --ntp-once or --lock-to-gnss (the clock is set from NTP or GNSS, then kept on TAI)" ;;
     *) die "--system-clock takes utc or tai, got $SYSTEM_CLOCK" ;;
 esac
 case "$UTC_OFFSET" in "" | *[!0-9]*) die "--utc-offset must be whole seconds, got $UTC_OFFSET" ;; esac
@@ -348,13 +357,13 @@ case "$TIME_SYNC" in
     servo) TIME_SYNC=builtin ;;
     *) die "--time-sync takes ntp, builtin, linuxptp or none, got $TIME_SYNC" ;;
 esac
-# What --setup-time-sync configures: NTP unless told otherwise; --ntp-once
-# and --seed-from-gnss set the clock themselves, so nothing else may (also
-# not a monitor installed beside an --ntp-once grandmaster).
+# What --setup-time-sync configures: NTP unless told otherwise; --ntp-once,
+# --seed-from-gnss and --lock-to-gnss set the clock themselves, so nothing
+# else may (also not a monitor installed beside an --ntp-once grandmaster).
 case "$TIME_SYNC" in
     none) SETUP="" ;;
     "")
-        if [ -n "$NTP_ONCE" ] || [ "$SEED" -eq 1 ] || { [ "$MONITOR" -eq 1 ] && [ -e "$NTP_STATE" ]; }; then
+        if [ -n "$NTP_ONCE" ] || [ "$SEED" -eq 1 ] || [ "$LOCK" -eq 1 ] || { [ "$MONITOR" -eq 1 ] && [ -e "$NTP_STATE" ]; }; then
             SETUP=builtin
         else
             SETUP=ntp
@@ -377,7 +386,10 @@ elif [ -n "$INTERNET_CHECK" ]; then
 fi
 case "$TIME_SYNC" in
     builtin | linuxptp) [ "$MONITOR" -eq 1 ] || die "--time-sync $TIME_SYNC needs --monitor" ;;
-    ntp) [ "$SEED" -eq 0 ] || die "--seed-from-gnss and --time-sync ntp exclude each other: NTP would pull the seeded clock away" ;;
+    ntp)
+        [ "$SEED" -eq 0 ] || die "--seed-from-gnss and --time-sync ntp exclude each other: NTP would pull the seeded clock away"
+        [ "$LOCK" -eq 0 ] || die "--lock-to-gnss and --time-sync ntp exclude each other: both would steer the clock"
+        ;;
 esac
 # The service command line: phc2sys does the --sync-phc work with linuxptp,
 # the --ntp-once gate the installer's own options; --time-sync is the
@@ -577,8 +589,9 @@ case "$TIME_SYNC" in
     builtin) CAPS_EXTRA=" CAP_SYS_TIME" ;;
     linuxptp) AFTER_EXTRA=" gptp-ptp4l-$IFACE.service" ;;
 esac
-# --seed-from-gnss sets the system clock from a GNSS master before serving.
-[ "$SEED" -eq 0 ] || CAPS_EXTRA=" CAP_SYS_TIME"
+# --seed-from-gnss sets the system clock from a GNSS master before serving,
+# --lock-to-gnss steers it to the GNSS receiver.
+[ "$SEED" -eq 0 ] && [ "$LOCK" -eq 0 ] || CAPS_EXTRA=" CAP_SYS_TIME"
 # --ptp udp binds the PTP ports 319/320.
 [ "$PTP" != udp ] || CAPS_EXTRA="$CAPS_EXTRA CAP_NET_BIND_SERVICE"
 
@@ -658,7 +671,8 @@ $GATE_LINES
 ExecStart=$BIN $IFACE --no-tui$SERVICE_ARGS
 # Runs as root for /dev/ptp* (PTP hardware clock) access, with capabilities
 # bounded to raw sockets + NIC timestamping configuration (+ setting clocks
-# with --time-sync builtin or --seed-from-gnss, + PTP's UDP ports with --ptp udp).
+# with --time-sync builtin, --seed-from-gnss or --lock-to-gnss, + PTP's UDP
+# ports with --ptp udp).
 CapabilityBoundingSet=CAP_NET_RAW CAP_NET_ADMIN$CAPS_EXTRA
 NoNewPrivileges=yes
 ProtectSystem=strict

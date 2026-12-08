@@ -253,6 +253,14 @@ impl Port1588 {
         ))
     }
 
+    /// clockClass, clockAccuracy and timeSource to announce (they follow
+    /// the GNSS lock).
+    pub fn set_quality(&mut self, class: u8, accuracy: u8, source: u8) {
+        self.announce.clock_class = class;
+        self.announce.clock_accuracy = accuracy;
+        self.announce.time_source = source;
+    }
+
     /// Serve (while gPTP announces) or stay silent.
     pub fn set_active(&mut self, active: bool, now: Instant) {
         if active && !self.active {

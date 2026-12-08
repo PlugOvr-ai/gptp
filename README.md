@@ -381,6 +381,12 @@ Selected options (see `--help` for all):
 | `--log-metrics <file>` | off | append JSONL health snapshots every 5 s |
 | `--pps-compare <dev>` | off | compare this clock with a GNSS receiver's PPS on this device (e.g. `/dev/pps0`), µs-accurate within the second |
 | `--gnss <host[:port]>` | off | the receiver's time messages over TCP (SBP `MSG_GPS_TIME`, port 55555 by default; NMEA ZDA/RMC also understood): the whole seconds for the PPS, or alone a ms-accurate offset |
+| `--lock-to-gnss` | off | grandmaster: steer the system clock to the GNSS (needs `--pps-compare` and `--gnss`); clockClass 6 locked, 7 in holdover |
+| `--gnss-wait <s>` | 300 | `--lock-to-gnss`: stay silent at startup until locked, at most s seconds (0 = announce at once) |
+| `--gnss-late-fix <step\|slew>` | step | `--lock-to-gnss`: a large offset found while already serving (late fix, GNSS back after holdover): one jump, or a rate change of up to `--gnss-max-slew` |
+| `--gnss-step-threshold <ms>` | 1 | `--lock-to-gnss`: offsets above this are stepped/slewed, below it the servo pulls them in |
+| `--gnss-max-slew <ppm>` | 100 | `--lock-to-gnss`: largest rate change for slewing (1..500) |
+| `--gnss-holdover <s>` | 3600 | `--lock-to-gnss`: announce holdover (clockClass 7) this long after losing GNSS, then `--clock-class` |
 | `--gnss-log-interval <s>` | 60 | log offset, drift and jitter to GNSS time as an event every s seconds (0 = only changes) |
 | `--status-interval <s>` | 5 | `--no-tui`: print the status lines every s seconds (events are printed as they happen) |
 | `--node-log-interval <s\|changed>` | status interval | `--no-tui`: print the `node:` lines every s seconds; `0` = never; `changed` = a node only when it appears, its IP or name changes, it goes silent (nothing heard for 120 s) or is heard again, a probe goes unanswered or is answered again, or its jitter exceeds 1 ms or drops below 0.8 ms (the line then ends in `change=…`) |
@@ -461,6 +467,40 @@ restart the service, so a reinstall picks up new code and arguments.
   latency). Only `--pps-compare`: the offset within the second only.
   The installer passes both options to the service. A whole-second offset
   such as 18, 19 or 37 s points at a time scale mix-up (UTC vs GPS vs TAI).
+- **Locking the grandmaster to GNSS** (`--lock-to-gnss`, with the two
+  options above): the grandmaster's time becomes GNSS time, and with it the
+  whole network's.
+
+  ```sh
+  ... | sudo sh -s -- eth0 --pps-compare /dev/pps0 --gnss 192.168.0.222 --lock-to-gnss
+  ```
+
+  At startup it stays silent (`WAITING FOR GNSS LOCK`) until the receiver
+  reports valid time and the PPS is labelled, steps the system clock once
+  to it (TAI with `--system-clock tai`, else UTC), and announces once the
+  offset is below 20 µs — at most `--gnss-wait` seconds (300), then it
+  announces with the current time and locks later. A slow PI servo on the
+  PPS (time constant ~10 s) then steers only the clock's rate, never steps:
+  a few µs against GPS, the interrupt jitter averaged out; the NIC clock
+  follows the system clock as before. Announce says clockClass 6 (locked),
+  clockAccuracy 0x25 (10 µs), timeSource GPS.
+
+  GNSS lost (no fix, no PPS, receiver unreachable): **holdover** on the
+  learned rate — the crystal's error is cancelled, the clock drifts only by
+  how that rate wanders (µs to ms per hour instead of up to 1.7 s per day);
+  clockClass 7 for `--gnss-holdover` seconds, then `--clock-class` again.
+
+  A large offset (> `--gnss-step-threshold`, 1 ms) found while already
+  serving — no fix within `--gnss-wait`, or GNSS back after a long
+  holdover — is handled by `--gnss-late-fix`: `step` (default) jumps once,
+  the slaves follow at once and see one time jump; `slew` changes the rate
+  by up to `--gnss-max-slew` (100 ppm) instead: no jump, but 1 ms takes
+  10 s, 1 s about 3 hours. Before announcing it always steps.
+
+  The installer disables the other time services (timesyncd, chrony, ...)
+  and grants CAP_SYS_TIME; while another one runs, the program does not
+  steer (ALARM in the log). `--ntp-once` can still give a rough time at
+  boot. Not combinable with `--gm-clock phc` (a free-running NIC clock).
 - **Hardware timestamping is used automatically** when the NIC supports it
   (e.g. Raspberry Pi 5 / CM4; check with `ethtool -T eth0`): frames are
   stamped in the MAC/PHY via `SO_TIMESTAMPING`. Sync origin (via the

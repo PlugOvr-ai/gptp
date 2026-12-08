@@ -382,7 +382,44 @@ pub struct GnssStatus {
     /// How late the time messages arrive after the second they name (from
     /// the PPS), ns: a sanity check of the labelling (must stay < 0.5 s).
     pub msg_latency_ns: Option<f64>,
+    /// --lock-to-gnss: the state of the servo steering this clock.
+    pub lock: Option<GnssLock>,
+    /// The servo's frequency correction of the system clock, ppm.
+    pub lock_freq_ppm: Option<f64>,
+    /// GNSS lost while locked: since when.
+    pub holdover_since: Option<Instant>,
     pub error: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GnssLock {
+    /// No usable GNSS time yet.
+    Waiting,
+    /// Removing a large offset by a rate change (--gnss-late-fix slew).
+    Slewing,
+    /// Pulling in a small offset.
+    Settling,
+    Locked,
+    /// GNSS lost: running on the learned rate (announced as clockClass 7).
+    Holdover,
+    /// GNSS lost longer than --gnss-holdover.
+    HoldoverExpired,
+    /// Not steering (no permission, or another time service is running).
+    Disabled,
+}
+
+impl GnssLock {
+    pub fn label(&self) -> &'static str {
+        match self {
+            GnssLock::Waiting => "waiting",
+            GnssLock::Slewing => "slewing",
+            GnssLock::Settling => "settling",
+            GnssLock::Locked => "locked",
+            GnssLock::Holdover => "holdover",
+            GnssLock::HoldoverExpired => "holdover-expired",
+            GnssLock::Disabled => "disabled",
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]

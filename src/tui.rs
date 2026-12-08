@@ -17,7 +17,7 @@ use crate::gm::Cmd;
 use crate::monitor::fmt_ns;
 use crate::ptp;
 use crate::state::{
-    GnssPrecision, GnssStatus, Ptp1588Status, Role, Status, SyncMonitor, SyncState,
+    GnssLock, GnssPrecision, GnssStatus, Ptp1588Status, Role, Status, SyncMonitor, SyncState,
 };
 
 pub fn run(state: Arc<Mutex<Status>>, cmds: Sender<Cmd>) -> Result<()> {
@@ -211,6 +211,13 @@ fn draw_title(f: &mut Frame, area: Rect, st: &Status) {
             Style::default()
                 .fg(Color::Black)
                 .bg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Role::Seeding if st.gnss.as_ref().is_some_and(|g| g.lock.is_some()) => (
+            "  WAITING FOR GNSS LOCK  ",
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
         ),
         Role::Seeding => (
@@ -816,6 +823,30 @@ fn draw_gnss(f: &mut Frame, area: Rect, g: &GnssStatus) {
             (false, _) => Span::styled("receiver not connected", bad),
         });
     }
+    if let Some(l) = g.lock {
+        let style = match l {
+            GnssLock::Locked => ok.bold(),
+            GnssLock::Settling | GnssLock::Slewing | GnssLock::Holdover => {
+                Style::default().fg(Color::Yellow).bold()
+            }
+            _ => bad,
+        };
+        sources.push(Span::raw("   "));
+        sources.push(Span::styled(
+            match l {
+                GnssLock::Locked => "LOCKED (clockClass 6)".to_string(),
+                GnssLock::Holdover => format!(
+                    "HOLDOVER {} s (clockClass 7)",
+                    g.holdover_since.map_or(0, |t| t.elapsed().as_secs())
+                ),
+                _ => l.label().to_uppercase(),
+            },
+            style,
+        ));
+        if let Some(f) = g.lock_freq_ppm {
+            sources.push(Span::styled(format!("  rate {f:+.3} ppm"), dim));
+        }
+    }
     if let Some(e) = &g.error {
         sources.push(Span::styled(format!("   {e}"), bad));
     }
@@ -1164,14 +1195,20 @@ mod tests {
             drift_ppm: Some(3.217),
             jitter_ns: Some(4_100.0),
             msg_latency_ns: Some(23_000_000.0),
+            lock: Some(GnssLock::Locked),
+            lock_freq_ppm: Some(-12.044),
             ..Default::default()
         });
+        st.role = Role::Seeding;
         let out = render(&st);
         if std::env::var("SHOW").is_ok() {
             println!("{out}");
         }
         assert!(out.contains("This clock − GNSS time  (PPS /dev/pps0 + 10.0.0.5:55555)"));
-        assert!(out.contains("PPS ✓ 3600 pulses   SBP time valid"));
+        assert!(out.contains(
+            "PPS ✓ 3600 pulses   SBP time valid   LOCKED (clockClass 6)  rate -12.044 ppm"
+        ));
+        assert!(out.contains("WAITING FOR GNSS LOCK"));
         assert!(out.contains(
             "Offset +2.000412 s   Drift +3.217 ppm   Jitter 4.10 µs   Msg latency +23.000 ms"
         ));

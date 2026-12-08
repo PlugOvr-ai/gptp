@@ -7,14 +7,15 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 
 use crate::clock::{stamp_to_tai, tx_stamp_missed, TaiClock};
-use crate::config::{Config, SystemClockScale};
+use crate::config::{Config, LateFix, SystemClockScale};
 use crate::gmclock;
+use crate::gnss;
 use crate::net::{self, RawSock};
 use crate::pdelay::PeerDelay;
 use crate::ptp::{self, AnnounceData, Msg};
 use crate::ptp1588::Port1588;
 use crate::seed::{self, Seeder};
-use crate::state::{ForeignMaster, Ptp1588Status, Role, Status};
+use crate::state::{ForeignMaster, GnssLock, Ptp1588Status, Role, Status};
 use crate::systemclock;
 
 pub enum Cmd {
@@ -40,7 +41,7 @@ pub fn run(
         domain: cfg.domain,
         sdo: ptp::SDO_GPTP,
     };
-    let our_announce = AnnounceData {
+    let mut our_announce = AnnounceData {
         priority1: cfg.priority1,
         clock_class: cfg.clock_class,
         clock_accuracy: cfg.clock_accuracy,
@@ -60,7 +61,10 @@ pub fn run(
     let mut seeder = cfg
         .seed_from_gnss
         .then(|| Seeder::new(start + Duration::from_secs_f64(cfg.seed_wait)));
-    let mut gm_active = seeder.is_none();
+    // --lock-to-gnss: silent until locked, at most --gnss-wait.
+    let mut gnss_wait =
+        (cfg.lock_to_gnss && cfg.gnss_wait > 0).then(|| start + Duration::from_secs(cfg.gnss_wait));
+    let mut gm_active = seeder.is_none() && gnss_wait.is_none();
     let handover_from = |t: Instant| cfg.handover.map(|m| t + Duration::from_secs_f64(m * 60.0));
     let mut handover_at = if gm_active {
         handover_from(start)
@@ -101,6 +105,13 @@ pub fn run(
                 "Seeding: listening up to {} s for a GNSS-locked master (clockClass 6/7) \
                  to take the time from before announcing",
                 cfg.seed_wait
+            ));
+        }
+        if gnss_wait.is_some() {
+            st.role = Role::Seeding;
+            st.log(format!(
+                "Waiting up to {} s for the GNSS lock before announcing",
+                cfg.gnss_wait
             ));
         }
         for l in clock_logs {
@@ -153,7 +164,7 @@ pub fn run(
     let mut next_sync = start;
     let mut pdelay = PeerDelay::new(start, cfg.log_pdelay_req_interval);
     // While seeding, the master we listen to is not a handover.
-    let mut announced_foreign_takeover = seeder.is_some();
+    let mut announced_foreign_takeover = seeder.is_some() || gnss_wait.is_some();
     let mut rxbuf = [0u8; 1600];
 
     loop {
@@ -202,6 +213,46 @@ pub fn run(
             st.log("Seeding skipped: announcing with the current time");
         }
 
+        if gm_active && gnss_wait.take().is_some() {
+            handover_at = handover_at.or_else(|| handover_from(Instant::now()));
+            let mut st = state.lock().unwrap();
+            st.handover_deadline = handover_at;
+            st.log("Waiting for the GNSS lock skipped: announcing with the current time");
+        }
+        if let Some(deadline) = gnss_wait {
+            let now = Instant::now();
+            let lock = state.lock().unwrap().gnss.as_ref().and_then(|g| g.lock);
+            let msg = match lock {
+                Some(GnssLock::Locked) => Some("Locked to GNSS: announcing".to_string()),
+                Some(GnssLock::Disabled) => Some(
+                    "WARNING: not steering to GNSS (see above) — announcing with the current time"
+                        .to_string(),
+                ),
+                _ if now >= deadline => Some(format!(
+                    "WARNING: no GNSS lock after {} s — announcing with the current time; \
+                     the lock follows later (--gnss-late-fix {})",
+                    cfg.gnss_wait,
+                    match cfg.gnss_late_fix {
+                        LateFix::Step => "step",
+                        LateFix::Slew => "slew",
+                    }
+                )),
+                _ => None,
+            };
+            if let Some(m) = msg {
+                gnss_wait = None;
+                gm_active = true;
+                announced_foreign_takeover = false;
+                next_announce = now;
+                next_sync = now;
+                handover_at = handover_from(now);
+                let mut st = state.lock().unwrap();
+                st.role = Role::ActiveGm;
+                st.handover_deadline = handover_at;
+                st.log(m);
+            }
+        }
+
         let now = Instant::now();
 
         if gm_active {
@@ -220,16 +271,28 @@ pub fn run(
 
         if gm_active {
             if now >= next_announce {
+                let (class, accuracy, source) = {
+                    let mut st = state.lock().unwrap();
+                    let q = gnss::announce_quality(&st, &cfg);
+                    st.clock_class = q.0;
+                    q
+                };
+                our_announce.clock_class = class;
+                our_announce.clock_accuracy = accuracy;
+                our_announce.time_source = source;
+                if let Some(p) = port1588.as_mut() {
+                    p.set_quality(class, accuracy, source);
+                }
                 let msg = builder.announce(
                     seq_announce,
                     cfg.log_announce_interval,
                     clock.utc_offset(),
                     cfg.priority1,
-                    cfg.clock_class,
-                    cfg.clock_accuracy,
+                    class,
+                    accuracy,
                     cfg.variance,
                     cfg.priority2,
-                    cfg.time_source,
+                    source,
                 );
                 seq_announce = seq_announce.wrapping_add(1);
                 if sock.send(&msg).is_ok() {

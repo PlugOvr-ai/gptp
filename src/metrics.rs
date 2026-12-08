@@ -84,7 +84,7 @@ fn snapshot_json(st: &Status) -> String {
     if let Some(g) = &st.gnss {
         let num = |v: Option<f64>, prec: usize| v.map_or("null".into(), |x| format!("{x:.prec$}"));
         s.push_str(&format!(
-            "\"gnss\":{{\"precision\":\"{}\",\"offset_ns\":{},\"drift_ppm\":{},\"jitter_ns\":{},\"msg_latency_ns\":{},\"time_valid\":{},\"pulses\":{}}},",
+            "\"gnss\":{{\"precision\":\"{}\",\"offset_ns\":{},\"drift_ppm\":{},\"jitter_ns\":{},\"msg_latency_ns\":{},\"time_valid\":{},\"pulses\":{},\"lock\":{},\"lock_rate_ppm\":{}}},",
             match g.precision {
                 crate::state::GnssPrecision::None => "none",
                 crate::state::GnssPrecision::Message => "message",
@@ -97,6 +97,8 @@ fn snapshot_json(st: &Status) -> String {
             num(g.msg_latency_ns, 0),
             g.time_valid,
             g.pulses,
+            g.lock.map_or("null".into(), |l| format!("\"{}\"", l.label())),
+            num(g.lock_freq_ppm, 4),
         ));
     }
     if let Some(sm) = &st.sync {

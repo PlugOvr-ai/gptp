@@ -62,6 +62,13 @@ fn main() -> Result<()> {
         );
     }
 
+    if cfg.lock_to_gnss && cfg.gm_clock == config::GmClock::Phc {
+        anyhow::bail!(
+            "--lock-to-gnss steers the system clock, but --gm-clock phc serves a free-running \
+             NIC clock — use --gm-clock auto, system or phc-disciplined"
+        );
+    }
+
     let scan_subnet = cfg
         .scan_subnet
         .as_deref()
@@ -235,6 +242,7 @@ fn run_headless(
 fn print_status(st: &Status) {
     let role = match st.role {
         Role::ActiveGm => "ACTIVE-GM",
+        Role::Seeding if st.gnss.as_ref().is_some_and(|g| g.lock.is_some()) => "WAITING-GNSS",
         Role::Seeding => "SEEDING",
         Role::Passive => "PASSIVE",
         Role::Monitor => "MONITOR",
